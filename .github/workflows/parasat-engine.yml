@@ -101,8 +101,7 @@ jobs:
         if: ${{ matrix.arch == 'x64' }}
         run: |
           cd flutter
-          sed -i "/-Wl,--undefined-version/d" engine/src/build/config/compiler/BUILD.gn
-          sed -i "s/Wno-nontrivial-memcall/Wno-nontrivial-memaccess/g" engine/src/build/config/compiler/BUILD.gn
+          # No BUILD.gn edits here: they are for Tizen's clang; the engine's own lld needs --undefined-version.
           engine/src/flutter/tools/gn \
             --target-os linux \
             --linux-cpu x64 \
