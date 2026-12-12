@@ -1,0 +1,135 @@
+# Parasat: builds the Tizen engine artifacts that flutter-tizen downloads, at this commit, for the Samsung (Tizen) player.
+# Replaces upstream's build.yml (which ran every arch and mode, plus Windows and macOS gen_snapshot, on every push).
+# Started by hand: gh workflow run parasat-engine.yml -R <owner>/flutter --ref <branch>
+#
+# Output: a GitHub release tagged with the first 8 characters of the commit (what flutter-tizen's cache looks for),
+# holding the same asset names and layout as flutter-tizen/flutter's releases, for the targets built:
+#   tizen-<arch>-release.zip              libflutter_engine.so, icudtl.dat
+#   tizen-<arch>-release_linux-x64.zip    gen_snapshot (the Linux host build; the CI job runs on Linux)
+# flutter-tizen then needs FLUTTER_TIZEN_ENGINE_REPO=<owner>/flutter and FLUTTER_TIZEN_ENGINE_TARGETS=tizen-arm-release.
+name: parasat-engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      arches:
+        description: 'JSON list of Tizen CPU architectures (arm = Samsung TVs 2020+; arm64 optional)'
+        required: true
+        default: '["arm"]'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # Public repository: 4 vCPU, 16 GB. A private repository gets 2 vCPU and takes about twice as long.
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    container:
+      image: ghcr.io/flutter-tizen/build-engine:latest
+      credentials:
+        username: ${{ github.repository_owner }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.arches) }}
+    env:
+      TRIPLE: ${{ matrix.arch == 'arm' && 'arm-linux-gnueabi' || 'aarch64-linux-gnu' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: flutter
+          fetch-depth: 1
+
+      - uses: actions/cache@v6
+        with:
+          path: /tizen_tools/sysroot
+          key: sysroot
+
+      - name: Install depot_tools
+        run: |
+          git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
+          echo "$PWD/depot_tools" >> $GITHUB_PATH
+          export PATH="$PWD/depot_tools:$PATH"
+          apt install -y ninja-build
+
+      - name: Run gclient sync
+        run: |
+          cd flutter
+          gclient config --unmanaged https://github.com/${{ github.repository }}
+          sed -i "s/'flutter'/'.'/g" ./.gclient
+          gclient setdep --var=download_dart_sdk=False --var=download_android_deps=False --var=download_fuchsia_deps=False --deps-file=DEPS
+          gclient sync -v --no-history --shallow
+
+      - name: Generate sysroot
+        run: flutter/engine/src/flutter/ci/tizen/generate_sysroot.py --out /tizen_tools/sysroot
+
+      - name: Build engine (release)
+        run: |
+          cd flutter
+          # Ignore unsupported linker option.
+          sed -i "/-Wl,--undefined-version/d" engine/src/build/config/compiler/BUILD.gn
+          sed -i "s/Wno-nontrivial-memcall/Wno-nontrivial-memaccess/g" engine/src/build/config/compiler/BUILD.gn
+
+          engine/src/flutter/tools/gn \
+            --target-os linux \
+            --linux-cpu ${{ matrix.arch }} \
+            --no-goma \
+            --no-lto \
+            --target-toolchain /tizen_tools/toolchains \
+            --target-sysroot /tizen_tools/sysroot/${{ matrix.arch }} \
+            --target-triple $TRIPLE \
+            --runtime-mode release \
+            --enable-fontconfig \
+            --disable-desktop-embeddings \
+            --target-dir build
+          cd engine/src
+          ninja -C out/build flutter_engine_library
+          cp -f flutter/third_party/icu/flutter/icudtl.dat out/build
+
+      - name: Build gen_snapshot (Linux x64 host)
+        run: |
+          cd flutter
+          ninja -C engine/src/out/build clang_x64/gen_snapshot
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tizen-${{ matrix.arch }}-release
+          path: |
+            flutter/engine/src/out/build/libflutter_engine.so
+            flutter/engine/src/out/build/icudtl.dat
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tizen-${{ matrix.arch }}-release_linux-x64
+          path: flutter/engine/src/out/build/clang_x64/gen_snapshot
+          if-no-files-found: error
+
+  release:
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+
+      - name: Create archives
+        run: |
+          for name in tizen-*; do
+            (cd "$name" && zip -qr "../$name.zip" .)
+          done
+          ls -l tizen-*.zip
+
+      - name: Set variables
+        run: echo "SHORT_SHA=$(git rev-parse --short=8 $GITHUB_SHA)" >> $GITHUB_ENV
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: 3.50.3 (${{ env.SHORT_SHA }})
+          tag_name: ${{ env.SHORT_SHA }}
+          target_commitish: ${{ github.sha }}
+          files: tizen-*.zip
+          body: Tizen engine for Flutter 3.50.3, built by ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
