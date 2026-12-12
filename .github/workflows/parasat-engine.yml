@@ -17,6 +17,11 @@ on:
         required: true
         default: '["arm"]'
         type: string
+      engine_ref:
+        description: 'Commit of this repository to build the engine from (default: the workflow ref). The release tag is its first 8 characters, so x64 for the emulator can be added to the release flutter-tizen already pins'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -36,11 +41,12 @@ jobs:
       matrix:
         arch: ${{ fromJSON(inputs.arches) }}
     env:
-      TRIPLE: ${{ matrix.arch == 'arm' && 'arm-linux-gnueabi' || 'aarch64-linux-gnu' }}
+      TRIPLE: ${{ matrix.arch == 'arm' && 'arm-linux-gnueabi' || (matrix.arch == 'x64' && 'x86_64-linux-gnu' || 'aarch64-linux-gnu') }}
     steps:
       - uses: actions/checkout@v7
         with:
           path: flutter
+          ref: ${{ inputs.engine_ref || github.sha }}
           fetch-depth: 1
 
       - uses: actions/cache@v6
@@ -67,6 +73,7 @@ jobs:
         run: flutter/engine/src/flutter/ci/tizen/generate_sysroot.py --out /tizen_tools/sysroot
 
       - name: Build engine (release)
+        if: ${{ matrix.arch != 'x64' }}
         run: |
           cd flutter
           # Ignore unsupported linker option.
@@ -89,10 +96,35 @@ jobs:
           ninja -C out/build flutter_engine_library
           cp -f flutter/third_party/icu/flutter/icudtl.dat out/build
 
+      # x64 (the Tizen emulator) as upstream builds it: the engine's own toolchain and sysroot, no Tizen sysroot.
+      - name: Build engine (release, x64)
+        if: ${{ matrix.arch == 'x64' }}
+        run: |
+          cd flutter
+          sed -i "/-Wl,--undefined-version/d" engine/src/build/config/compiler/BUILD.gn
+          sed -i "s/Wno-nontrivial-memcall/Wno-nontrivial-memaccess/g" engine/src/build/config/compiler/BUILD.gn
+          engine/src/flutter/tools/gn \
+            --target-os linux \
+            --linux-cpu x64 \
+            --no-goma \
+            --target-triple $TRIPLE \
+            --runtime-mode release \
+            --enable-fontconfig \
+            --disable-desktop-embeddings \
+            --target-dir build
+          cd engine/src
+          ninja -C out/build flutter_engine_library
+          cp -f flutter/third_party/icu/flutter/icudtl.dat out/build
+
       - name: Build gen_snapshot (Linux x64 host)
         run: |
           cd flutter
-          ninja -C engine/src/out/build clang_x64/gen_snapshot
+          if [ "${{ matrix.arch }}" = x64 ]; then
+            ninja -C engine/src/out/build gen_snapshot
+            mkdir -p engine/src/out/build/clang_x64 && cp engine/src/out/build/gen_snapshot engine/src/out/build/clang_x64/gen_snapshot
+          else
+            ninja -C engine/src/out/build clang_x64/gen_snapshot
+          fi
 
       - uses: actions/upload-artifact@v7
         with:
@@ -113,6 +145,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.engine_ref || github.sha }}
 
       - uses: actions/download-artifact@v8
 
@@ -124,12 +158,12 @@ jobs:
           ls -l tizen-*.zip
 
       - name: Set variables
-        run: echo "SHORT_SHA=$(git rev-parse --short=8 $GITHUB_SHA)" >> $GITHUB_ENV
+        run: echo "SHORT_SHA=$(git rev-parse --short=8 HEAD)" >> $GITHUB_ENV
 
       - uses: softprops/action-gh-release@v3
         with:
           name: 3.50.3 (${{ env.SHORT_SHA }})
           tag_name: ${{ env.SHORT_SHA }}
-          target_commitish: ${{ github.sha }}
+          target_commitish: ${{ inputs.engine_ref || github.sha }}
           files: tizen-*.zip
           body: Tizen engine for Flutter 3.50.3, built by ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
